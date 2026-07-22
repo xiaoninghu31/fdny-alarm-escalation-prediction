@@ -1,0 +1,932 @@
+---
+title: "2011Project"
+output: pdf_document
+date: "2026-01-22"
+author: "Jiaqi Wang, Xiaoning Hu, Xiaoxi Yuan"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+###Data Cleaning Process
+
+## 1. Package and data loading
+```{r}
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(stringr)
+library(cluster)
+library(caret)
+library(pROC)
+library(rpart)
+library(rpart.plot)
+d0 <- read.csv("filtered_data_2023.csv", stringsAsFactors = FALSE)
+```
+
+## 2. cleaning
+```{r}
+# Create analysis dataset with cleaned and engineered variables
+d <- d0 %>%
+  mutate(
+    # Parse incident timestamp and extract temporal features
+    incident_datetime = ymd_hms(incident_datetime, quiet = TRUE),
+    hour  = hour(incident_datetime),                                    # Hour of day (0–23)
+    wday  = wday(incident_datetime, label = TRUE, abbr = TRUE, week_start = 1), # Day of week (Mon–Sun)
+    month = month(incident_datetime, label = TRUE, abbr = TRUE),        # Calendar month
+    escalated = ifelse(is.na(highest_alarm_level), NA,
+                       ifelse(highest_alarm_level == "First Alarm", 0, 1)),
+
+    # Convert categorical variables to factors
+    incident_borough = as.factor(incident_borough),
+    alarm_box_borough = as.factor(alarm_box_borough),
+    alarm_source_description_tx = as.factor(alarm_source_description_tx),
+    incident_classification_group = as.factor(incident_classification_group),
+
+    # Coerce response and resource variables to numeric (suppressing parsing warnings)
+    dispatch_response_seconds_qy = suppressWarnings(as.numeric(dispatch_response_seconds_qy)),
+    incident_response_seconds_qy = suppressWarnings(as.numeric(incident_response_seconds_qy)),
+    incident_travel_tm_seconds_qy = suppressWarnings(as.numeric(incident_travel_tm_seconds_qy)),
+    engines_assigned_quantity = suppressWarnings(as.numeric(engines_assigned_quantity)),
+    ladders_assigned_quantity = suppressWarnings(as.numeric(ladders_assigned_quantity)),
+    other_units_assigned_quantity = suppressWarnings(as.numeric(other_units_assigned_quantity))
+  )
+
+# Restrict to incidents with observed escalation status
+d_sup <- d %>% filter(!is.na(escalated))
+
+# Report empirical escalation rate
+cat("\nEscalation rate (1 = escalated beyond First Alarm):\n")
+print(prop.table(table(d_sup$escalated)))
+```
+
+## 3. explorary data analysis
+```{r}
+d_sup %>%
+  group_by(incident_borough) %>%          # group by borough
+  summarise(
+    escalation_rate =                     # proportion escalated
+      mean(as.numeric(as.character(escalated)))
+  )
+```
+Escalation events are extremely rare across all boroughs, with rates well below 1% and minimal variation by location or time of day.
+
+## 4. clustering
+```{r}
+set.seed(2011)
+clu_vars <- d %>%
+  select(
+    hour,
+    dispatch_response_seconds_qy,
+    incident_travel_tm_seconds_qy,
+    engines_assigned_quantity,
+    ladders_assigned_quantity,
+    other_units_assigned_quantity
+  ) %>%
+  na.omit()
+
+N_CLUSTER <- 50000
+if (nrow(clu_vars) > N_CLUSTER) {
+  set.seed(2011)
+  clu_vars <- clu_vars[sample(nrow(clu_vars), N_CLUSTER), ]
+}
+
+# standardization
+X <- scale(clu_vars)
+
+# cluster size balance
+cluster_size_cv <- function(labels) {
+  s <- as.numeric(table(labels))
+  sd(s) / mean(s)
+}
+
+g_values <- c(3, 4, 5)
+
+kmeans_results <- list()
+cg_kmeans <- numeric(length(g_values))
+
+for (i in seq_along(g_values)) {
+  g <- g_values[i]
+  km <- kmeans(X, centers = g, nstart = 25)
+  kmeans_results[[as.character(g)]] <- km
+  cg_kmeans[i] <- cluster_size_cv(km$cluster)
+  
+  cat("K-means: g =", g,
+      " | c(g) =", round(cg_kmeans[i], 3), "\n")
+}
+
+## choose g with reasonable balance
+cg_kmeans_df <- data.frame(
+  g = g_values,
+  c_g = cg_kmeans
+)
+print(cg_kmeans_df)
+
+## Fix final g 
+g_opt <- 4
+km_final <- kmeans_results[[as.character(g_opt)]]
+
+## hierarchical clustering
+H_N <- min(8000, nrow(X))
+set.seed(2011)
+h_idx <- sample(seq_len(nrow(X)), H_N)
+X_h <- X[h_idx, ]
+
+dmat <- dist(X_h)
+hc <- hclust(dmat, method = "ward.D2")
+
+plot(hc, labels = FALSE,
+     main = "Hierarchical Clustering Dendrogram (Ward.D2)",
+     xlab = "", sub = "")
+
+hc_clusters <- cutree(hc, k = g_opt)
+
+cat("Hierarchical clustering c(g):",
+    round(cluster_size_cv(hc_clusters), 3), "\n")
+
+## compare clusterings: xtabs
+
+km_labels_sub <- km_final$cluster[h_idx]
+
+cluster_crosstab <- xtabs(
+  ~ kmeans + hclust,
+  data = data.frame(
+    kmeans = km_labels_sub,
+    hclust = hc_clusters
+  )
+)
+
+print(cluster_crosstab)
+## Cluster interpretation
+
+clu_profile <- clu_vars %>%
+  mutate(cluster = factor(km_final$cluster)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n = n(),
+    mean_response_time = mean(dispatch_response_seconds_qy),
+    mean_travel_time = mean(incident_travel_tm_seconds_qy),
+    mean_engines = mean(engines_assigned_quantity),
+    mean_ladders = mean(ladders_assigned_quantity),
+    .groups = "drop"
+  )
+
+print(clu_profile)
+
+```
+
+## classification
+```{r}
+# Predictors: time features + borough + alarm source (+ optional operational measures)
+sup_vars <- c(
+  "escalated",
+  "hour", "wday", "month",
+  "incident_borough", "alarm_source_description_tx",
+  "dispatch_response_seconds_qy",
+  "incident_travel_tm_seconds_qy",
+  "engines_assigned_quantity", "ladders_assigned_quantity", "other_units_assigned_quantity"
+)
+
+d_sup2 <- d_sup %>%
+  select(all_of(sup_vars)) %>%
+  mutate(
+    escalated = factor(escalated, levels = c(0,1), labels = c("No","Yes"))
+  ) %>%
+  na.omit()
+# Train-test split
+set.seed(2011)
+train_id <- createDataPartition(d_sup2$escalated, p = 0.8, list = FALSE)
+train <- d_sup2[train_id, ]
+test  <- d_sup2[-train_id, ]
+
+# Common CV setup
+ctrl <- trainControl(
+  method = "cv", number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# Logistic regression
+set.seed(2011)
+glm_fit <- train(
+  escalated ~ .,
+  data = train,
+  method = "glm",
+  family = binomial(),
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+print(glm_fit)
+
+# Evaluate on test
+glm_prob <- predict(glm_fit, newdata = test, type = "prob")[, "Yes"]
+glm_pred <- ifelse(glm_prob >= 0.5, "Yes", "No") %>% factor(levels = c("No","Yes"))
+cm_glm <- confusionMatrix(glm_pred, test$escalated, positive = "Yes")
+print(cm_glm)
+
+roc_glm <- roc(response = test$escalated, predictor = glm_prob, levels = c("No","Yes"), direction = "<")
+cat("\nTest AUC (GLM):", as.numeric(auc(roc_glm)), "\n")
+plot(roc_glm, main = "ROC - Logistic Regression")
+
+# Tree-based model
+rpart_fit <- train(
+  escalated ~ .,
+  data = train,
+  method = "rpart",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneLength = 10
+)
+
+print(rpart_fit)
+
+rpart_prob <- predict(rpart_fit, newdata = test, type = "prob")[, "Yes"]
+rpart_pred <- ifelse(rpart_prob >= 0.5, "Yes", "No") %>% factor(levels = c("No","Yes"))
+cm_rpart <- confusionMatrix(rpart_pred, test$escalated, positive = "Yes")
+print(cm_rpart)
+
+roc_rp <- roc(response = test$escalated, predictor = rpart_prob, levels = c("No","Yes"), direction = "<")
+cat("\nTest AUC (CART):", as.numeric(auc(roc_rp)), "\n")
+plot(roc_rp, main = "ROC - CART (rpart)")
+
+# compare
+get_metrics <- function(cm, roc_obj) {
+  acc <- as.numeric(cm$overall["Accuracy"])
+  sens <- as.numeric(cm$byClass["Sensitivity"])
+  spec <- as.numeric(cm$byClass["Specificity"])
+  aucv <- as.numeric(auc(roc_obj))
+  data.frame(Accuracy = acc, Sensitivity = sens, Specificity = spec, AUC = aucv)
+}
+
+res_compare <- rbind(
+  GLM  = get_metrics(cm_glm, roc_glm),
+  CART = get_metrics(cm_rpart, roc_rp)
+)
+
+cat("\n Test-set Performance Summary \n")
+print(res_compare)
+```
+The ROC curve for the tree-based model appears less smooth than that of logistic regression, reflecting the discrete nature of probability estimates produced by decision trees, particularly under severe class imbalance. Nevertheless, test-set AUC indicates that the CART model achieves competitive discriminatory performance.
+
+
+
+###Data Analysis
+```{r data-prep}
+library(tidyverse)
+library(lubridate)
+library(sf)
+library(tigris)
+
+filtered_data_2023 <- read.csv("filtered_data_2023.csv")
+```
+
+
+## 2.5
+
+
+```{r}
+library(ggplot2)
+
+# identify borough column by name pattern
+borough_col <- grep("borough|boro", names(filtered_data_2023),
+                     ignore.case = TRUE, value = TRUE)
+
+# stop if no borough column is found
+if (length(borough_col) == 0) {
+  stop("No borough-like column found. Try checking names(filtered_data_2023).")
+}
+
+ggplot(filtered_data_2023, aes(x = .data[[borough_col[1]]])) +
+  geom_bar() +                            # count incidents per borough
+  labs(
+    title = "Distribution of FDNY Emergency Incidents by Borough (2023)",
+    x = borough_col[1],                   # borough name
+    y = "Number of Incidents"              # incident count
+  ) +
+  theme_minimal()                         # clean theme
+
+
+```
+
+## 2.5
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# Filter out incidents with missing alarm-level information
+# and explicitly order alarm levels by increasing severity
+filtered_data_2023 <- filtered_data_2023 %>%
+  filter(!is.na(highest_alarm_level)) %>%
+  mutate(
+    highest_alarm_level = factor(
+      highest_alarm_level,
+      levels = c(
+        "First Alarm",
+        "Second Alarm",
+        "Third Alarm",
+        "Fourth Alarm",
+        "Fifth Alarm",
+        "All Hands Working"
+      )
+    )
+  )
+
+# Plot the distribution of highest alarm levels across FDNY incidents in 2023
+ggplot(filtered_data_2023, aes(x = highest_alarm_level)) +
+  geom_bar() +
+  labs(
+    title = "Distribution of Highest Alarm Level in FDNY Emergency Incidents (2023)",
+    x = "Highest Alarm Level",
+    y = "Number of Incidents"
+  ) +
+  theme_minimal()
+
+```
+
+## 3.1
+
+```{r}
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+
+# 1) Find a datetime column
+dt_candidates <- grep("date|time|datetime", names(filtered_data_2023),
+                      ignore.case = TRUE, value = TRUE)
+
+if (length(dt_candidates) == 0) {
+  stop("No datetime-like column found. Please check names(filtered_data_2023).")
+}
+
+# Prefer columns that look like incident datetime
+dt_preferred <- grep("incident", dt_candidates, ignore.case = TRUE, value = TRUE)
+dt_col <- if (length(dt_preferred) > 0) dt_preferred[1] else dt_candidates[1]
+
+# 2) Parse datetime + create hour
+filtered_data_2023 <- filtered_data_2023 %>%
+  mutate(
+    incident_dt = ymd_hms(.data[[dt_col]], quiet = TRUE),
+    incident_dt = ifelse(is.na(incident_dt),
+                         ymd_hm(.data[[dt_col]], quiet = TRUE),
+                         incident_dt),
+    incident_dt = as.POSIXct(incident_dt, origin = "1970-01-01"),
+    hour = hour(incident_dt)
+  )
+
+# 3) Density plot of hour of day
+ggplot(filtered_data_2023 %>% filter(!is.na(hour)), aes(x = hour)) +
+  geom_density() +
+  scale_x_continuous(breaks = seq(0, 23, by = 3), limits = c(0, 23)) +
+  labs(
+    title = "Density of Emergency Incidents by Hour of Day",
+    x = "Hour of Day",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+```
+
+
+## 3.2
+
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+filtered_data_2023 <- filtered_data_2023 %>%
+  filter(!is.na(highest_alarm_level)) %>%   # drop missing alarm levels
+  mutate(
+    highest_alarm_level = factor(           # set logical alarm order
+      highest_alarm_level,
+      levels = c(
+        "First Alarm",
+        "Second Alarm",
+        "Third Alarm",
+        "Fourth Alarm",
+        "Fifth Alarm",
+        "All Hands Working"
+      )
+    )
+  )
+# Form the plot
+ggplot(filtered_data_2023, aes(x = highest_alarm_level)) +
+  geom_bar() +                              # count incidents by alarm level
+  labs(
+    title = "Distribution of Highest Alarm Level in FDNY Emergency Incidents (2023)",
+    x = "Highest Alarm Level",
+    y = "Number of Incidents"
+  ) +
+    # Apply clean minimal theme
+  theme_minimal() 
+
+```
+
+
+## 4.2
+
+
+```{r}
+library(dplyr)
+
+# Select variables for clustering
+cluster_data <- filtered_data_2023 %>%
+  dplyr::select(
+    hour,
+    incident_borough,
+    alarm_box_borough
+  )
+
+# Quick checks
+cat("Rows in raw selected data:", nrow(cluster_data), "\n")
+cat("Missing values per column:\n")
+print(colSums(is.na(cluster_data)))
+
+# Keep complete cases only
+cluster_data <- cluster_data %>% filter(complete.cases(.))
+cat("Rows after complete.cases:", nrow(cluster_data), "\n")
+
+# Continuous variables
+cont_vars <- cluster_data %>%
+  dplyr::select(hour) %>%
+  scale()
+
+# Categorical variables: one-hot encoding
+cat_vars <- model.matrix(
+  ~ incident_borough + alarm_box_borough - 1,
+  data = cluster_data
+)
+
+# PCA on continuous variables
+pca_cont <- prcomp(cont_vars, scale. = FALSE)
+
+# PCA on categorical (one-hot encoded) variables
+pca_cat <- prcomp(cat_vars, scale. = TRUE)
+
+# Combine PCA scores for clustering
+
+cluster_data_pca <- cbind(
+  PC_cont_1 = pca_cont$x[, 1],
+  PC_cat_1  = pca_cat$x[, 1],
+  PC_cat_2  = pca_cat$x[, 2]
+)
+
+# Confirm dimensions
+cat("Clustering input dimensions:", dim(cluster_data_pca), "\n")
+head(cluster_data_pca)
+
+```
+
+
+## 4.3
+
+
+```{r}
+set.seed(123)
+
+wss <- sapply(1:10, function(k) {
+  kmeans(cluster_data_pca, centers = k, nstart = 10)$tot.withinss
+})
+
+plot(
+  1:10, wss, type = "b",
+  xlab = "Number of Clusters (k)",
+  ylab = "Total Within-Cluster Sum of Squares",
+  main = "Elbow Plot for k-means Clustering (PCA-based)"
+)
+
+```
+
+
+## 4.4
+
+
+```{r}
+set.seed(123)
+
+kmeans_4 <- kmeans(
+  cluster_data_pca,
+  centers = 4,
+  nstart = 20
+)
+
+# Cluster sizes
+kmeans_4$size
+
+# Attach cluster labels back to original data
+filtered_data_2023$cluster_k4 <- factor(kmeans_4$cluster)
+
+# Cluster summary
+cluster_summary <- filtered_data_2023 %>%
+  group_by(cluster_k4) %>%
+  summarise(
+    mean_hour = mean(hour, na.rm = TRUE),
+    sd_hour   = sd(hour, na.rm = TRUE),
+    n         = n()
+  )
+
+cluster_summary
+
+set.seed(123)
+
+kmeans_4 <- kmeans(
+  cluster_data_pca,
+  centers = 4,
+  nstart = 20
+)
+
+# Cluster sizes
+kmeans_4$size
+
+# Attach cluster labels back to original data
+filtered_data_2023$cluster_k4 <- factor(kmeans_4$cluster)
+
+# Cluster summary
+cluster_summary <- filtered_data_2023 %>%
+  group_by(cluster_k4) %>%
+  summarise(
+    mean_hour = mean(hour, na.rm = TRUE),
+    sd_hour   = sd(hour, na.rm = TRUE),
+    n         = n()
+  )
+
+cluster_summary
+
+library(ggplot2)
+
+pca_plot_df <- data.frame(
+  PC1 = cluster_data_pca[, 1],
+  PC2 = cluster_data_pca[, 2],
+  cluster = factor(kmeans_4$cluster)
+)
+
+ggplot(pca_plot_df, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "k-means Clustering Results (k = 4)",
+    x = "Principal Component 1",
+    y = "Principal Component 2",
+    color = "Cluster"
+  ) +
+  theme_minimal()
+```
+
+
+# 4.5
+```{r}
+set.seed(123)
+
+# Subsample for dendrogram visualization (hclust on full 670k is too heavy)
+sub_idx <- sample(1:nrow(cluster_data_pca), size = 3000)
+cluster_data_sub <- cluster_data_pca[sub_idx, ]
+
+# Distance matrix (Euclidean on PCA-derived features)
+dist_mat <- dist(cluster_data_sub)
+
+# Hierarchical clustering using complete linkage
+hc_complete <- hclust(dist_mat, method = "complete")
+
+# Plot dendrogram
+plot(
+  hc_complete,
+  labels = FALSE,
+  main = "Hierarchical Clustering Dendrogram (Complete Linkage, PCA-based)",
+  xlab = "",
+  sub = ""
+)
+
+# Cut tree to obtain 4 clusters
+hc_clusters <- cutree(hc_complete, k = 4)
+
+# Cluster sizes (subsample)
+table(hc_clusters)
+
+library(ggplot2)
+
+hc_plot_df <- data.frame(
+  PC1 = cluster_data_sub[, 1],   # PC_cont_1 (hour-based)
+  PC2 = cluster_data_sub[, 2],   # PC_cat_1
+  cluster = factor(hc_clusters)
+)
+
+ggplot(hc_plot_df, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(alpha = 0.4) +
+  labs(
+    title = "Hierarchical Clustering Results (k = 4)",
+    x = "Principal Component 1",
+    y = "Principal Component 2",
+    color = "Cluster"
+  ) +
+  theme_minimal()
+
+```
+
+
+
+
+
+## 5.1
+
+
+```{r}
+# Create binary escalation outcome
+filtered_data_2023 <- filtered_data_2023 %>%
+  mutate(
+    escalated = ifelse(highest_alarm_level == "First Alarm", 0, 1)
+  )
+
+# Check class balance
+table(filtered_data_2023$escalated)
+prop.table(table(filtered_data_2023$escalated))
+
+```
+
+## 5.2
+
+
+```{r}
+set.seed(123)
+
+# Select predictors and outcome
+model_data <- filtered_data_2023 %>%
+  dplyr::select(
+    escalated,
+    hour,
+    incident_borough
+  ) %>%
+  na.omit()
+
+cat("Rows in model_data:", nrow(model_data), "\n")
+cat("Missing values per column:\n")
+print(colSums(is.na(model_data)))
+
+# Train-test split (70/30)
+n <- nrow(model_data)
+train_idx <- sample(1:n, size = 0.7 * n)
+
+train_data <- model_data[train_idx, ]
+test_data  <- model_data[-train_idx, ]
+
+cat("Train rows:", nrow(train_data), "\n")
+cat("Test rows:", nrow(test_data), "\n")
+
+cat("Train outcome distribution:\n")
+print(table(train_data$escalated))
+cat("Test outcome distribution:\n")
+print(table(test_data$escalated))
+
+```
+
+
+## 5.3
+
+
+```{r}
+# Fit logistic regression model
+logit_model <- glm(
+  escalated ~ hour + incident_borough,
+  data = train_data,
+  family = binomial
+)
+
+summary(logit_model)
+
+# Predicted probabilities
+test_probs <- predict(
+  logit_model,
+  newdata = test_data,
+  type = "response"
+)
+
+# Default 0.5 cutoff
+test_pred <- ifelse(test_probs > 0.5, 1, 0)
+test_data <- test_data %>%
+  mutate(
+    pred_prob = test_probs,
+    pred_class = test_pred
+  )
+table(Predicted = test_pred, Actual = test_data$escalated)
+
+mean(test_pred == test_data$escalated)
+
+```
+
+
+## 5.4
+
+
+```{r}
+library(dplyr)
+library(rpart)
+library(rpart.plot)
+
+set.seed(123)
+
+## 5.4.0 Robust metrics
+get_metrics <- function(cm) {
+  all_levels <- c("0", "1")
+
+  # Make sure cm has row/col names
+  if (is.null(rownames(cm))) rownames(cm) <- all_levels[seq_len(nrow(cm))]
+  if (is.null(colnames(cm))) colnames(cm) <- all_levels[seq_len(ncol(cm))]
+
+  # Add missing rows
+  for (r in setdiff(all_levels, rownames(cm))) {
+    cm <- rbind(cm, setNames(rep(0, ncol(cm)), colnames(cm)))
+    rownames(cm)[nrow(cm)] <- r
+  }
+
+  # Add missing cols
+  for (c in setdiff(all_levels, colnames(cm))) {
+    cm <- cbind(cm, setNames(rep(0, nrow(cm)), NULL))
+    colnames(cm)[ncol(cm)] <- c
+  }
+
+  # Reorder to 2x2 in "0","1"
+  cm <- cm[all_levels, all_levels, drop = FALSE]
+
+  TN <- cm["0", "0"]
+  FP <- cm["1", "0"]
+  FN <- cm["0", "1"]
+  TP <- cm["1", "1"]
+
+  accuracy  <- (TP + TN) / sum(cm)
+  recall    <- ifelse((TP + FN) == 0, NA, TP / (TP + FN))     # sensitivity
+  precision <- ifelse((TP + FP) == 0, NA, TP / (TP + FP))
+  f1        <- ifelse(is.na(precision) | is.na(recall) | (precision + recall) == 0,
+                      NA,
+                      2 * precision * recall / (precision + recall))
+
+  data.frame(
+    accuracy = accuracy,
+    recall = recall,
+    precision = precision,
+    f1 = f1,
+    TP = TP, FP = FP, TN = TN, FN = FN
+  )
+}
+
+## 5.4.1 Fit baseline classification tree
+tree_model <- rpart(
+  escalated ~ hour + incident_borough,
+  data = train_data,
+  method = "class"
+)
+
+# Plot baseline tree
+rpart.plot(tree_model, main = "Classification Tree for Escalation (Baseline)")
+
+## 5.4.2 Predict probabilities on test set
+# Probability of class "1" (escalated)
+tree_probs <- predict(tree_model, newdata = test_data, type = "prob")[, "1"]
+
+summary(tree_probs)
+
+## 5.4.3 Evaluate baseline tree at default cutoff 0.5
+cutoff_default <- 0.5
+tree_pred_05 <- ifelse(tree_probs > cutoff_default, 1, 0)
+
+cm_tree_05 <- table(Predicted = tree_pred_05, Actual = test_data$escalated)
+cm_tree_05
+get_metrics(cm_tree_05)
+
+## 5.4.4 Threshold scan
+thresholds <- c(0.05, 0.02, 0.01, 0.005, 0.002, 0.001)
+
+results <- lapply(thresholds, function(t) {
+  pred <- ifelse(tree_probs > t, 1, 0)
+  cm <- table(Predicted = pred, Actual = test_data$escalated)
+  m <- get_metrics(cm)
+  m$threshold <- t
+  m
+})
+
+results_df <- do.call(rbind, results)
+results_df <- results_df[, c("threshold","accuracy","recall","precision","f1","TP","FP","TN","FN")]
+results_df
+
+## 5.4.5 Choose a working cutoff (prioritize F1, then recall)
+# Choose best threshold by F1 (ties broken by recall)
+best_row <- results_df[order(-results_df$f1, -results_df$recall), ][1, ]
+best_threshold <- best_row$threshold
+best_threshold
+
+# Evaluate at chosen threshold
+tree_pred_best <- ifelse(tree_probs > best_threshold, 1, 0)
+cm_tree_best <- table(Predicted = tree_pred_best, Actual = test_data$escalated)
+cm_tree_best
+get_metrics(cm_tree_best)
+
+## 5.4.6 Tune tree complexity using CP table
+printcp(tree_model)
+plotcp(tree_model)
+
+# Choose CP that minimizes cross-validated error (xerror)
+best_cp <- tree_model$cptable[which.min(tree_model$cptable[,"xerror"]), "CP"]
+best_cp
+
+tree_pruned <- prune(tree_model, cp = best_cp)
+
+# Plot pruned tree
+rpart.plot(tree_pruned, main = "Pruned Classification Tree (Tuned)")
+
+## 5.4.7 Evaluate pruned tree using the SAME chosen threshold
+tree_pruned_probs <- predict(tree_pruned, newdata = test_data, type = "prob")[, "1"]
+
+tree_pruned_pred_best <- ifelse(tree_pruned_probs > best_threshold, 1, 0)
+cm_tree_pruned_best <- table(Predicted = tree_pruned_pred_best, Actual = test_data$escalated)
+cm_tree_pruned_best
+get_metrics(cm_tree_pruned_best)
+
+## 5.4.8 Compare baseline vs pruned at default 0.5
+tree_pruned_pred_05 <- ifelse(tree_pruned_probs > 0.5, 1, 0)
+cm_tree_pruned_05 <- table(Predicted = tree_pruned_pred_05, Actual = test_data$escalated)
+cm_tree_pruned_05
+get_metrics(cm_tree_pruned_05)
+
+```
+
+## 6 map
+```{r}
+library(dplyr)
+library(sf)
+library(tigris)
+library(ggplot2)
+
+# Predicted probabilities
+test_probs <- predict(
+  logit_model,
+  newdata = test_data,
+  type = "response"
+)
+
+# Predicted class using 0.5 cutoff
+test_pred <- ifelse(test_probs > 0.5, 1, 0)
+
+# Attach predictions to test_data
+test_data <- test_data %>%
+  mutate(
+    pred_prob = test_probs,
+    pred_class = test_pred
+  )
+
+geo_perf <- test_data %>%
+  mutate(
+    false_negative = as.integer(pred_class == 0 & escalated == 1)
+  ) %>%
+  group_by(incident_borough) %>%
+  summarise(
+    n = n(),
+    fn_rate = mean(false_negative),
+    .groups = "drop"
+  )
+
+options(tigris_use_cache = TRUE)
+
+nyc_boroughs <- counties(
+  state = "NY",
+  cb = TRUE
+) %>%
+  filter(NAME %in% c(
+    "New York",     # Manhattan
+    "Kings",        # Brooklyn
+    "Queens",       # Queens
+    "Bronx",        # Bronx
+    "Richmond"      # Staten Island
+  )) %>%
+  mutate(
+    incident_borough = case_when(
+      NAME == "New York"  ~ "MANHATTAN",
+      NAME == "Kings"     ~ "BROOKLYN",
+      NAME == "Queens"   ~ "QUEENS",
+      NAME == "Bronx"    ~ "BRONX",
+      NAME == "Richmond" ~ "STATEN ISLAND"
+    )
+  )
+
+geo_perf <- geo_perf %>%
+  mutate(incident_borough = toupper(incident_borough))
+
+nyc_map_perf <- nyc_boroughs %>%
+  left_join(geo_perf, by = "incident_borough")
+
+ggplot(nyc_map_perf) +
+  geom_sf(aes(fill = fn_rate), color = "white", size = 0.4) +
+  scale_fill_viridis_c(
+    option = "magma",
+    name = "False Negative Rate",
+    na.value = "grey90"
+  ) +
+  labs(
+    title = "Geographic Variation in Model False Negative Rates",
+    subtitle = "Borough-level diagnosis of underestimation of escalation risk",
+    caption = "Logistic regression predictions on test data"
+  ) +
+  theme_minimal()
+
+```
+
